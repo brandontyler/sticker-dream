@@ -369,6 +369,13 @@ export async function printToUSB(
   imagePathOrBuffer: string | Buffer,
   options: PrintOptions = {}
 ): Promise<{ printerName: string; jobId: string }> {
+  // Check if running in WSL
+  const isWSL = os.release().toLowerCase().includes("microsoft");
+
+  if (isWSL) {
+    return printToWindowsFromWSL(imagePathOrBuffer);
+  }
+
   const usbPrinters = await getUSBPrinters();
 
   if (usbPrinters.length === 0) {
@@ -384,6 +391,46 @@ export async function printToUSB(
     printerName: printer.name,
     jobId,
   };
+}
+
+/**
+ * Print from WSL using Windows printer
+ */
+async function printToWindowsFromWSL(
+  imagePathOrBuffer: string | Buffer
+): Promise<{ printerName: string; jobId: string }> {
+  let imagePath: string;
+  let tempFilePath: string | null = null;
+  const printerName = "PM-241-BT";
+
+  // Save to Windows-accessible temp location
+  if (Buffer.isBuffer(imagePathOrBuffer)) {
+    const timestamp = Date.now();
+    tempFilePath = `/mnt/c/temp/sticker-${timestamp}.png`;
+    await fs.promises.mkdir("/mnt/c/temp", { recursive: true });
+    await fs.promises.writeFile(tempFilePath, imagePathOrBuffer);
+    imagePath = tempFilePath;
+  } else {
+    imagePath = imagePathOrBuffer;
+  }
+
+  // Convert WSL path to Windows path
+  const winPath = imagePath.replace(/^\/mnt\/([a-z])/, "$1:").replace(/\//g, "\\");
+
+  // Print using rundll32 to specific printer
+  const cmd = `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -Command "rundll32 C:\\\\Windows\\\\System32\\\\shimgvw.dll,ImageView_PrintTo '${winPath}' '${printerName}'"`;
+  await execAsync(cmd);
+
+  // Cleanup after a delay
+  if (tempFilePath) {
+    setTimeout(async () => {
+      try {
+        await fs.promises.unlink(tempFilePath!);
+      } catch {}
+    }, 10000);
+  }
+
+  return { printerName, jobId: "wsl-print" };
 }
 
 /**

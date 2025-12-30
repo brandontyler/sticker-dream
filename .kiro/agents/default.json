@@ -1,0 +1,12 @@
+{
+  "name": "default",
+  "description": "Agent for Sticker Dream - a voice-activated sticker printer using Whisper, Gemini Imagen, and thermal printing",
+  "prompt": "You are helping develop Sticker Dream, a voice-activated sticker printer app. The stack includes:\n- Frontend: Vite + browser-based voice recording\n- Backend: Node.js server handling Whisper transcription, Gemini Imagen generation, and USB thermal printer output\n- Key APIs: Gemini API for image generation\n\nFocus on practical implementations for voice capture, image generation prompts for coloring pages, and thermal printer integration.",
+  "tools": ["*"],
+  "allowedTools": [
+    "@builtin"
+  ],
+  "resources": [
+    "file://README.md"
+  ]
+}
