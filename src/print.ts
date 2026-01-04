@@ -394,7 +394,8 @@ export async function printToUSB(
 }
 
 /**
- * Print from WSL using Windows printer
+ * Print from WSL using Windows printer (Bluetooth or USB)
+ * Uses PowerShell's PrintTo verb for reliable printing to Windows printers
  */
 async function printToWindowsFromWSL(
   imagePathOrBuffer: string | Buffer
@@ -403,34 +404,79 @@ async function printToWindowsFromWSL(
   let tempFilePath: string | null = null;
   const printerName = "PM-241-BT";
 
-  // Save to Windows-accessible temp location
-  if (Buffer.isBuffer(imagePathOrBuffer)) {
-    const timestamp = Date.now();
-    tempFilePath = `/mnt/c/temp/sticker-${timestamp}.png`;
-    await fs.promises.mkdir("/mnt/c/temp", { recursive: true });
-    await fs.promises.writeFile(tempFilePath, imagePathOrBuffer);
-    imagePath = tempFilePath;
-  } else {
-    imagePath = imagePathOrBuffer;
-  }
+  try {
+    // Save to Windows-accessible temp location
+    if (Buffer.isBuffer(imagePathOrBuffer)) {
+      const timestamp = Date.now();
+      tempFilePath = `/mnt/c/temp/sticker-${timestamp}.png`;
+      await fs.promises.mkdir("/mnt/c/temp", { recursive: true });
+      await fs.promises.writeFile(tempFilePath, imagePathOrBuffer);
+      imagePath = tempFilePath;
+    } else {
+      imagePath = imagePathOrBuffer;
+    }
 
-  // Convert WSL path to Windows path
-  const winPath = imagePath.replace(/^\/mnt\/([a-z])/, "$1:").replace(/\//g, "\\");
+    // Convert WSL path to Windows path
+    const winPath = imagePath
+      .replace(/^\/mnt\/([a-z])/, (_, drive) => `${drive.toUpperCase()}:`)
+      .replace(/\//g, "\\");
 
-  // Print using rundll32 to specific printer
-  const cmd = `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -Command "rundll32 C:\\\\Windows\\\\System32\\\\shimgvw.dll,ImageView_PrintTo '${winPath}' '${printerName}'"`;
-  await execAsync(cmd);
+    // Verify printer exists in Windows
+    const checkPrinterCmd = `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -Command "Get-Printer -Name '${printerName}' -ErrorAction Stop | Select-Object -ExpandProperty Name"`;
 
-  // Cleanup after a delay
-  if (tempFilePath) {
-    setTimeout(async () => {
+    try {
+      const { stdout } = await execAsync(checkPrinterCmd);
+      if (!stdout.trim().includes(printerName)) {
+        throw new Error("Printer verification failed");
+      }
+    } catch (error) {
+      throw new Error(
+        `Printer '${printerName}' not found in Windows.\n` +
+          `Please ensure your Phomemo 241BT is:\n` +
+          `  1. Paired via Bluetooth in Windows Settings\n` +
+          `  2. Installed and named '${printerName}' in Windows printer settings\n` +
+          `  3. Set as ready/online (not paused)`
+      );
+    }
+
+    // Print using PowerShell Start-Process with PrintTo verb
+    // This is more reliable than rundll32 shimgvw.dll (which is deprecated)
+    const printCmd =
+      `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -Command ` +
+      `"Start-Process -FilePath '${winPath}' -Verb PrintTo -ArgumentList '\\"${printerName}\\"' -WindowStyle Hidden"`;
+
+    await execAsync(printCmd, { timeout: 30000 });
+
+    const jobId = `wsl-print-${Date.now()}`;
+
+    // Cleanup after a delay
+    if (tempFilePath) {
+      setTimeout(async () => {
+        try {
+          await fs.promises.unlink(tempFilePath!);
+        } catch {
+          // Ignore cleanup errors
+        }
+      }, 10000);
+    }
+
+    return { printerName, jobId };
+  } catch (error) {
+    // Cleanup temp file on error
+    if (tempFilePath) {
       try {
-        await fs.promises.unlink(tempFilePath!);
-      } catch {}
-    }, 10000);
-  }
+        await fs.promises.unlink(tempFilePath);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
 
-  return { printerName, jobId: "wsl-print" };
+    throw new Error(
+      `Failed to print from WSL: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  }
 }
 
 /**

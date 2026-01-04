@@ -25,7 +25,11 @@ pnpm install
 GEMINI_API_KEY=your_api_key_here
 ```
 
-3. Connect a USB thermal printer. Currently only supports USB printer in MacOS - I would like to get this running with bluetooth or a receipt printer instead.
+3. Connect a thermal printer:
+   - **macOS/Linux**: USB thermal printer via CUPS
+   - **WSL (Windows Subsystem for Linux)**: Bluetooth or USB via Windows printer system
+     - For Bluetooth: Pair your Phomemo 241BT in Windows Settings, ensure it's named "PM-241-BT"
+     - Automatically routes print jobs from WSL to Windows printer
 
 ## Running
 
@@ -53,11 +57,20 @@ Then open the ngrok URL on your phone.
 
 ## Printers
 
-TLDR: [The Phomemo](https://amzn.to/4hOmqki) PM2 will work great over bluetooth or USB.
+TLDR: [The Phomemo 241BT](https://amzn.to/4hOmqki) works great over Bluetooth or USB.
 
 While any printer will work, I'm using a 4x6 thermal printer with 4x6 shipping labels. These printers are fast, cheap and don't require ink.
 
-Theoretically a bluetooth printer will work as well, but I have not tested. I'd love to get this working with these cheap Niimbot / Bluetooth "Cat printer", though those labels are plastic and not colour-able.
+### Bluetooth Support
+
+**WSL Users**: Bluetooth printing is fully supported! The app automatically detects WSL and routes print jobs through Windows.
+- Pair your Phomemo 241BT via Windows Bluetooth settings
+- Install the printer driver and ensure it's named "PM-241-BT"
+- The app will automatically find and use it
+
+**macOS/Linux**: Bluetooth printers can work via CUPS with appropriate Bluetooth backend configuration.
+
+**Alternative printers**: Niimbot / "Cat printer" bluetooth printers may work but use plastic labels (not ideal for coloring).
 
 ## Tips
 
