@@ -7,6 +7,23 @@ import * as os from "node:os";
 const execAsync = promisify(exec);
 
 /**
+ * Detected platform for printing
+ */
+type PrintPlatform = "cups" | "wsl" | "windows";
+
+function detectPlatform(): PrintPlatform {
+  if (process.platform === "win32") {
+    return "windows";
+  }
+  if (os.release().toLowerCase().includes("microsoft")) {
+    return "wsl";
+  }
+  return "cups";
+}
+
+const platform = detectPlatform();
+
+/**
  * Represents a printer with its details
  */
 export interface Printer {
@@ -34,37 +51,31 @@ export interface PrintOptions {
   cupOptions?: Record<string, string>;
 }
 
-/**
- * Get a list of all available printers on macOS
- * @returns Array of printer objects
- */
-export async function getAllPrinters(): Promise<Printer[]> {
-  try {
-    // Get printer names and status
-    const { stdout: printerList } = await execAsync("lpstat -p -d");
+// ---------------------------------------------------------------------------
+// CUPS (macOS / Linux) implementation
+// ---------------------------------------------------------------------------
 
-    // Get printer URIs/devices
+async function cups_getAllPrinters(): Promise<Printer[]> {
+  try {
+    const { stdout: printerList } = await execAsync("lpstat -p -d");
     const { stdout: printerDevices } = await execAsync("lpstat -v");
 
     const printers: Printer[] = [];
     const lines = printerList.split("\n");
     const deviceLines = printerDevices.split("\n");
 
-    // Parse default printer
     let defaultPrinter = "";
     const defaultMatch = printerList.match(/system default destination: (.+)/);
     if (defaultMatch) {
       defaultPrinter = defaultMatch[1];
     }
 
-    // Parse each printer
     for (const line of lines) {
       const match = line.match(/printer (.+?) (.*)/);
       if (match) {
         const printerName = match[1];
         const status = match[2] || "unknown";
 
-        // Find the device URI for this printer
         const deviceLine = deviceLines.find((d) => d.includes(printerName));
         let uri = "";
         let isUSB = false;
@@ -73,7 +84,6 @@ export async function getAllPrinters(): Promise<Printer[]> {
           const uriMatch = deviceLine.match(/device for (.+?): (.+)/);
           if (uriMatch) {
             uri = uriMatch[2];
-            // Check if it's a USB printer
             isUSB = uri.toLowerCase().includes("usb");
           }
         }
@@ -99,6 +109,363 @@ export async function getAllPrinters(): Promise<Printer[]> {
   }
 }
 
+async function cups_isPrinterEnabled(printerName: string): Promise<boolean> {
+  try {
+    const { stdout } = await execAsync(`lpstat -p "${printerName}"`);
+    const isDisabled =
+      stdout.toLowerCase().includes("disabled") ||
+      stdout.toLowerCase().includes("paused");
+    return !isDisabled;
+  } catch (error) {
+    throw new Error(
+      `Failed to check printer status: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  }
+}
+
+async function cups_enablePrinter(printerName: string): Promise<string> {
+  try {
+    await execAsync(`cupsenable "${printerName}"`);
+    await execAsync(`cupsaccept "${printerName}"`);
+    return `Printer "${printerName}" has been enabled and is now accepting jobs`;
+  } catch (error) {
+    throw new Error(
+      `Failed to enable printer: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  }
+}
+
+async function cups_getPrinterInfo(printerName: string): Promise<string> {
+  try {
+    const { stdout } = await execAsync(`lpoptions -p "${printerName}" -l`);
+    return stdout;
+  } catch (error) {
+    throw new Error(
+      `Failed to get printer info: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  }
+}
+
+function cups_buildPrintCommand(
+  printerName: string,
+  imagePath: string,
+  options: PrintOptions = {}
+): string {
+  const args: string[] = ["lp"];
+  args.push("-d", `"${printerName}"`);
+
+  if (options.copies && options.copies > 1) {
+    args.push("-n", options.copies.toString());
+  }
+  if (options.media) {
+    args.push("-o", `media=${options.media}`);
+  }
+  if (options.grayscale) {
+    args.push("-o", "ColorModel=Gray");
+  }
+  if (options.fitToPage) {
+    args.push("-o", "fit-to-page");
+  }
+  if (options.cupOptions) {
+    for (const [key, value] of Object.entries(options.cupOptions)) {
+      args.push("-o", `${key}=${value}`);
+    }
+  }
+  args.push(`"${imagePath}"`);
+  return args.join(" ");
+}
+
+async function cups_printImage(
+  printerName: string,
+  imagePath: string,
+  options: PrintOptions = {}
+): Promise<string> {
+  const command = cups_buildPrintCommand(printerName, imagePath, options);
+  const { stdout } = await execAsync(command);
+  const jobMatch = stdout.match(/request id is .+-(\d+)/);
+  return jobMatch ? jobMatch[1] : stdout.trim();
+}
+
+async function cups_getPrintJobStatus(jobId?: string): Promise<string> {
+  try {
+    const command = jobId ? `lpq ${jobId}` : "lpq";
+    const { stdout } = await execAsync(command);
+    return stdout;
+  } catch (error) {
+    throw new Error(
+      `Failed to get job status: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  }
+}
+
+async function cups_cancelPrintJob(jobId: string): Promise<void> {
+  try {
+    await execAsync(`cancel ${jobId}`);
+  } catch (error) {
+    throw new Error(
+      `Failed to cancel job: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Native Windows implementation (PowerShell)
+// ---------------------------------------------------------------------------
+
+/** Escape single quotes for PowerShell string literals */
+function psEscape(s: string): string {
+  return s.replace(/'/g, "''");
+}
+
+async function win_getAllPrinters(): Promise<Printer[]> {
+  try {
+    const cmd = `powershell -NoProfile -Command "Get-Printer | Select-Object Name,PortName,PrinterStatus,IsDefault | ConvertTo-Json -Compress"`;
+    const { stdout } = await execAsync(cmd);
+
+    if (!stdout.trim()) {
+      return [];
+    }
+
+    // PowerShell returns a single object (not array) when there's only one printer
+    const raw = JSON.parse(stdout.trim());
+    const items: Array<{
+      Name: string;
+      PortName: string;
+      PrinterStatus: number;
+      IsDefault: boolean;
+    }> = Array.isArray(raw) ? raw : [raw];
+
+    return items.map((p) => {
+      const portLower = (p.PortName ?? "").toLowerCase();
+      const isUSB = portLower.includes("usb");
+      // PrinterStatus: 0 = Normal, 1 = Paused, etc.
+      const statusText = p.PrinterStatus === 0 ? "idle" : `status ${p.PrinterStatus}`;
+      return {
+        name: p.Name,
+        uri: p.PortName ?? "",
+        status: statusText,
+        isDefault: !!p.IsDefault,
+        isUSB,
+        description: statusText,
+      };
+    });
+  } catch (error) {
+    throw new Error(
+      `Failed to get printers: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  }
+}
+
+async function win_isPrinterEnabled(printerName: string): Promise<boolean> {
+  try {
+    const cmd = `powershell -NoProfile -Command "(Get-Printer -Name '${psEscape(printerName)}').PrinterStatus"`;
+    const { stdout } = await execAsync(cmd);
+    const status = parseInt(stdout.trim(), 10);
+    // 0 = Normal, 1 = Paused
+    return status === 0;
+  } catch (error) {
+    throw new Error(
+      `Failed to check printer status: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  }
+}
+
+async function win_enablePrinter(printerName: string): Promise<string> {
+  try {
+    await execAsync(
+      `powershell -NoProfile -Command "Set-Printer -Name '${psEscape(printerName)}' -PrinterStatus Normal"`
+    );
+    return `Printer "${printerName}" has been enabled and is now accepting jobs`;
+  } catch (error) {
+    // Try alternative approach using Resume-Printer (available on some Windows versions)
+    try {
+      await execAsync(
+        `powershell -NoProfile -Command "Resume-Printer -Name '${psEscape(printerName)}'"`
+      );
+      return `Printer "${printerName}" has been resumed`;
+    } catch {
+      throw new Error(
+        `Failed to enable printer: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    }
+  }
+}
+
+async function win_getPrinterInfo(printerName: string): Promise<string> {
+  try {
+    const cmd = `powershell -NoProfile -Command "Get-Printer -Name '${psEscape(printerName)}' | Format-List *"`;
+    const { stdout } = await execAsync(cmd);
+    return stdout;
+  } catch (error) {
+    throw new Error(
+      `Failed to get printer info: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  }
+}
+
+async function win_printImage(
+  printerName: string,
+  imagePath: string,
+  _options: PrintOptions = {}
+): Promise<string> {
+  // Use Start-Process with PrintTo verb to send to a specific printer
+  const cmd =
+    `powershell -NoProfile -Command "Start-Process -FilePath '${psEscape(imagePath)}' ` +
+    `-Verb PrintTo -ArgumentList '\\\"${psEscape(printerName)}\\\"' -WindowStyle Hidden"`;
+
+  await execAsync(cmd, { timeout: 30000 });
+
+  // Windows PrintTo doesn't return a job ID; generate a synthetic one
+  return `win-print-${Date.now()}`;
+}
+
+async function win_getPrintJobStatus(jobId?: string): Promise<string> {
+  try {
+    if (jobId) {
+      // For synthetic job IDs we can't query a specific job; list all
+      const cmd = `powershell -NoProfile -Command "Get-PrintJob -PrinterName * | Select-Object Id,JobStatus,DocumentName | ConvertTo-Json -Compress"`;
+      const { stdout } = await execAsync(cmd);
+      return stdout || "No active print jobs";
+    }
+    const cmd = `powershell -NoProfile -Command "Get-PrintJob -PrinterName * | Select-Object Id,PrinterName,JobStatus,DocumentName | ConvertTo-Json -Compress"`;
+    const { stdout } = await execAsync(cmd);
+    return stdout || "No active print jobs";
+  } catch (error) {
+    throw new Error(
+      `Failed to get job status: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  }
+}
+
+async function win_cancelPrintJob(jobId: string): Promise<void> {
+  try {
+    // If it's our synthetic ID, cancel all jobs for all printers
+    if (jobId.startsWith("win-print-")) {
+      await execAsync(
+        `powershell -NoProfile -Command "Get-Printer | ForEach-Object { Get-PrintJob -PrinterName $_.Name -ErrorAction SilentlyContinue | Remove-PrintJob -ErrorAction SilentlyContinue }"`
+      );
+    } else {
+      // Try to cancel a numeric job ID across all printers
+      await execAsync(
+        `powershell -NoProfile -Command "Get-Printer | ForEach-Object { Remove-PrintJob -PrinterName $_.Name -ID ${jobId} -ErrorAction SilentlyContinue }"`
+      );
+    }
+  } catch (error) {
+    throw new Error(
+      `Failed to cancel job: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// WSL implementation (print through Windows from WSL)
+// ---------------------------------------------------------------------------
+
+async function wsl_getAllPrinters(): Promise<Printer[]> {
+  try {
+    const cmd = `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -Command "Get-Printer | Select-Object Name,PortName,PrinterStatus,IsDefault | ConvertTo-Json -Compress"`;
+    const { stdout } = await execAsync(cmd);
+
+    if (!stdout.trim()) {
+      return [];
+    }
+
+    const raw = JSON.parse(stdout.trim());
+    const items: Array<{
+      Name: string;
+      PortName: string;
+      PrinterStatus: number;
+      IsDefault: boolean;
+    }> = Array.isArray(raw) ? raw : [raw];
+
+    return items.map((p) => {
+      const portLower = (p.PortName ?? "").toLowerCase();
+      const isUSB = portLower.includes("usb");
+      const statusText = p.PrinterStatus === 0 ? "idle" : `status ${p.PrinterStatus}`;
+      return {
+        name: p.Name,
+        uri: p.PortName ?? "",
+        status: statusText,
+        isDefault: !!p.IsDefault,
+        isUSB,
+        description: statusText,
+      };
+    });
+  } catch (error) {
+    throw new Error(
+      `Failed to get printers via WSL: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  }
+}
+
+async function wsl_isPrinterEnabled(printerName: string): Promise<boolean> {
+  try {
+    const cmd = `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -Command "(Get-Printer -Name '${psEscape(printerName)}').PrinterStatus"`;
+    const { stdout } = await execAsync(cmd);
+    const status = parseInt(stdout.trim(), 10);
+    return status === 0;
+  } catch (error) {
+    throw new Error(
+      `Failed to check printer status via WSL: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  }
+}
+
+async function wsl_enablePrinter(printerName: string): Promise<string> {
+  try {
+    await execAsync(
+      `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -Command "Set-Printer -Name '${psEscape(printerName)}' -PrinterStatus Normal"`
+    );
+    return `Printer "${printerName}" has been enabled via WSL`;
+  } catch (error) {
+    throw new Error(
+      `Failed to enable printer via WSL: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Public API — dispatches to the right platform
+// ---------------------------------------------------------------------------
+
+/**
+ * Get a list of all available printers
+ * @returns Array of printer objects
+ */
+export async function getAllPrinters(): Promise<Printer[]> {
+  if (platform === "windows") return win_getAllPrinters();
+  if (platform === "wsl") return wsl_getAllPrinters();
+  return cups_getAllPrinters();
+}
+
 /**
  * Get all USB-connected printers
  * @returns Array of USB printer objects
@@ -114,22 +481,9 @@ export async function getUSBPrinters(): Promise<Printer[]> {
  * @returns True if printer is enabled and accepting jobs
  */
 export async function isPrinterEnabled(printerName: string): Promise<boolean> {
-  try {
-    const { stdout } = await execAsync(`lpstat -p "${printerName}"`);
-
-    // Check for disabled/paused states
-    const isDisabled =
-      stdout.toLowerCase().includes("disabled") ||
-      stdout.toLowerCase().includes("paused");
-
-    return !isDisabled;
-  } catch (error) {
-    throw new Error(
-      `Failed to check printer status: ${
-        error instanceof Error ? error.message : String(error)
-      }`
-    );
-  }
+  if (platform === "windows") return win_isPrinterEnabled(printerName);
+  if (platform === "wsl") return wsl_isPrinterEnabled(printerName);
+  return cups_isPrinterEnabled(printerName);
 }
 
 /**
@@ -138,21 +492,9 @@ export async function isPrinterEnabled(printerName: string): Promise<boolean> {
  * @returns Success message
  */
 export async function enablePrinter(printerName: string): Promise<string> {
-  try {
-    // Enable/resume the printer using cupsenable
-    await execAsync(`cupsenable "${printerName}"`);
-
-    // Also accept jobs (in case it was rejecting)
-    await execAsync(`cupsaccept "${printerName}"`);
-
-    return `Printer "${printerName}" has been enabled and is now accepting jobs`;
-  } catch (error) {
-    throw new Error(
-      `Failed to enable printer: ${
-        error instanceof Error ? error.message : String(error)
-      }`
-    );
-  }
+  if (platform === "windows") return win_enablePrinter(printerName);
+  if (platform === "wsl") return wsl_enablePrinter(printerName);
+  return cups_enablePrinter(printerName);
 }
 
 /**
@@ -194,16 +536,10 @@ export async function checkAndResumePrinter(
  * @returns Printer details including supported options
  */
 export async function getPrinterInfo(printerName: string): Promise<string> {
-  try {
-    const { stdout } = await execAsync(`lpoptions -p "${printerName}" -l`);
-    return stdout;
-  } catch (error) {
-    throw new Error(
-      `Failed to get printer info: ${
-        error instanceof Error ? error.message : String(error)
-      }`
-    );
-  }
+  if (platform === "windows") return win_getPrinterInfo(printerName);
+  if (platform === "cups") return cups_getPrinterInfo(printerName);
+  // WSL falls back to Windows info
+  return win_getPrinterInfo(printerName);
 }
 
 /**
@@ -240,52 +576,6 @@ async function validateImageFile(filePath: string): Promise<void> {
 }
 
 /**
- * Build the print command with options
- */
-function buildPrintCommand(
-  printerName: string,
-  imagePath: string,
-  options: PrintOptions = {}
-): string {
-  const args: string[] = ["lp"];
-
-  // Add printer name
-  args.push("-d", `"${printerName}"`);
-
-  // Add copies
-  if (options.copies && options.copies > 1) {
-    args.push("-n", options.copies.toString());
-  }
-
-  // Add media size
-  if (options.media) {
-    args.push("-o", `media=${options.media}`);
-  }
-
-  // Add grayscale option
-  if (options.grayscale) {
-    args.push("-o", "ColorModel=Gray");
-  }
-
-  // Fit to page
-  if (options.fitToPage) {
-    args.push("-o", "fit-to-page");
-  }
-
-  // Add custom CUPS options
-  if (options.cupOptions) {
-    for (const [key, value] of Object.entries(options.cupOptions)) {
-      args.push("-o", `${key}=${value}`);
-    }
-  }
-
-  // Add the file path
-  args.push(`"${imagePath}"`);
-
-  return args.join(" ");
-}
-
-/**
  * Print an image to a specific printer
  * @param printerName Name of the printer to use
  * @param imagePathOrBuffer Path to the image file or a Buffer containing the image data
@@ -303,7 +593,6 @@ export async function printImage(
   try {
     // Handle Buffer input by creating a temporary file
     if (Buffer.isBuffer(imagePathOrBuffer)) {
-      // Create a temporary file
       const tempDir = os.tmpdir();
       const timestamp = Date.now();
       const randomId = Math.random().toString(36).substring(7);
@@ -311,12 +600,9 @@ export async function printImage(
         tempDir,
         `print-temp-${timestamp}-${randomId}.png`
       );
-
-      // Write buffer to temp file
       await fs.promises.writeFile(tempFilePath, imagePathOrBuffer);
       imagePath = tempFilePath;
     } else {
-      // Validate the image file path
       await validateImageFile(imagePathOrBuffer);
       imagePath = imagePathOrBuffer;
     }
@@ -329,13 +615,15 @@ export async function printImage(
       throw new Error(`Printer not found: ${printerName}`);
     }
 
-    const command = buildPrintCommand(printerName, imagePath, options);
-    const { stdout } = await execAsync(command);
-
-    // Extract job ID from output
-    // Output format: "request id is PrinterName-JobID (1 file(s))"
-    const jobMatch = stdout.match(/request id is .+-(\d+)/);
-    const jobId = jobMatch ? jobMatch[1] : stdout.trim();
+    let jobId: string;
+    if (platform === "windows") {
+      jobId = await win_printImage(printerName, imagePath, options);
+    } else if (platform === "cups") {
+      jobId = await cups_printImage(printerName, imagePath, options);
+    } else {
+      // WSL – handled by printToUSB's WSL path; shouldn't normally reach here
+      jobId = await cups_printImage(printerName, imagePath, options);
+    }
 
     return jobId;
   } catch (error) {
@@ -345,12 +633,10 @@ export async function printImage(
       }`
     );
   } finally {
-    // Clean up temporary file if one was created
     if (tempFilePath) {
       try {
         await fs.promises.unlink(tempFilePath);
       } catch (error) {
-        // Ignore cleanup errors
         console.warn(
           `Warning: Could not delete temporary file: ${tempFilePath}`
         );
@@ -369,28 +655,95 @@ export async function printToUSB(
   imagePathOrBuffer: string | Buffer,
   options: PrintOptions = {}
 ): Promise<{ printerName: string; jobId: string }> {
-  // Check if running in WSL
-  const isWSL = os.release().toLowerCase().includes("microsoft");
-
-  if (isWSL) {
+  if (platform === "wsl") {
     return printToWindowsFromWSL(imagePathOrBuffer);
   }
 
+  if (platform === "windows") {
+    return printToWindowsNative(imagePathOrBuffer, options);
+  }
+
+  // CUPS path (macOS / Linux)
   const usbPrinters = await getUSBPrinters();
 
   if (usbPrinters.length === 0) {
     throw new Error("No USB printers found");
   }
 
-  // Use the first USB printer or the default one if it's USB
   const printer = usbPrinters.find((p) => p.isDefault) || usbPrinters[0];
-
   const jobId = await printImage(printer.name, imagePathOrBuffer, options);
 
   return {
     printerName: printer.name,
     jobId,
   };
+}
+
+/**
+ * Print from native Windows to the first available printer
+ */
+async function printToWindowsNative(
+  imagePathOrBuffer: string | Buffer,
+  options: PrintOptions = {}
+): Promise<{ printerName: string; jobId: string }> {
+  let imagePath: string;
+  let tempFilePath: string | null = null;
+
+  try {
+    if (Buffer.isBuffer(imagePathOrBuffer)) {
+      const tempDir = os.tmpdir();
+      const timestamp = Date.now();
+      const randomId = Math.random().toString(36).substring(7);
+      tempFilePath = path.join(
+        tempDir,
+        `sticker-${timestamp}-${randomId}.png`
+      );
+      await fs.promises.writeFile(tempFilePath, imagePathOrBuffer);
+      imagePath = tempFilePath;
+    } else {
+      await validateImageFile(imagePathOrBuffer);
+      imagePath = imagePathOrBuffer;
+    }
+
+    // Find a printer — prefer USB, then default, then first available
+    const allPrinters = await getAllPrinters();
+    if (allPrinters.length === 0) {
+      throw new Error("No printers found on this Windows system");
+    }
+
+    const usbPrinter = allPrinters.find((p) => p.isUSB);
+    const defaultPrinter = allPrinters.find((p) => p.isDefault);
+    const printer = usbPrinter || defaultPrinter || allPrinters[0];
+
+    const jobId = await win_printImage(printer.name, imagePath, options);
+
+    // Cleanup temp file after a delay (give the print spooler time to read it)
+    if (tempFilePath) {
+      const pathToClean = tempFilePath;
+      setTimeout(async () => {
+        try {
+          await fs.promises.unlink(pathToClean);
+        } catch {
+          // Ignore cleanup errors
+        }
+      }, 10000);
+    }
+
+    return { printerName: printer.name, jobId };
+  } catch (error) {
+    if (tempFilePath) {
+      try {
+        await fs.promises.unlink(tempFilePath);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    throw new Error(
+      `Failed to print on Windows: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  }
 }
 
 /**
@@ -402,7 +755,23 @@ async function printToWindowsFromWSL(
 ): Promise<{ printerName: string; jobId: string }> {
   let imagePath: string;
   let tempFilePath: string | null = null;
-  const printerName = "PM-241-BT";
+
+  // Try to find the best printer via WSL → Windows bridge
+  let printerName = "PM-241-BT"; // fallback default
+  try {
+    const wslPrinters = await wsl_getAllPrinters();
+    const usbPrinter = wslPrinters.find((p) => p.isUSB);
+    const defaultPrinter = wslPrinters.find((p) => p.isDefault);
+    if (usbPrinter) {
+      printerName = usbPrinter.name;
+    } else if (defaultPrinter) {
+      printerName = defaultPrinter.name;
+    } else if (wslPrinters.length > 0) {
+      printerName = wslPrinters[0].name;
+    }
+  } catch {
+    // Fall back to hardcoded printer name
+  }
 
   try {
     // Save to Windows-accessible temp location
@@ -418,11 +787,11 @@ async function printToWindowsFromWSL(
 
     // Convert WSL path to Windows path
     const winPath = imagePath
-      .replace(/^\/mnt\/([a-z])/, (_, drive) => `${drive.toUpperCase()}:`)
+      .replace(/^\/mnt\/([a-z])/, (_, drive: string) => `${drive.toUpperCase()}:`)
       .replace(/\//g, "\\");
 
     // Verify printer exists in Windows
-    const checkPrinterCmd = `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -Command "Get-Printer -Name '${printerName}' -ErrorAction Stop | Select-Object -ExpandProperty Name"`;
+    const checkPrinterCmd = `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -Command "Get-Printer -Name '${psEscape(printerName)}' -ErrorAction Stop | Select-Object -ExpandProperty Name"`;
 
     try {
       const { stdout } = await execAsync(checkPrinterCmd);
@@ -432,18 +801,17 @@ async function printToWindowsFromWSL(
     } catch (error) {
       throw new Error(
         `Printer '${printerName}' not found in Windows.\n` +
-          `Please ensure your Phomemo 241BT is:\n` +
-          `  1. Paired via Bluetooth in Windows Settings\n` +
-          `  2. Installed and named '${printerName}' in Windows printer settings\n` +
+          `Please ensure your printer is:\n` +
+          `  1. Paired via Bluetooth or connected via USB in Windows Settings\n` +
+          `  2. Installed and visible in Windows printer settings\n` +
           `  3. Set as ready/online (not paused)`
       );
     }
 
     // Print using PowerShell Start-Process with PrintTo verb
-    // This is more reliable than rundll32 shimgvw.dll (which is deprecated)
     const printCmd =
-      `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -Command ` +
-      `"Start-Process -FilePath '${winPath}' -Verb PrintTo -ArgumentList '\\"${printerName}\\"' -WindowStyle Hidden"`;
+      `/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -Command ` +
+      `"Start-Process -FilePath '${winPath}' -Verb PrintTo -ArgumentList '\\"${psEscape(printerName)}\\"' -WindowStyle Hidden"`;
 
     await execAsync(printCmd, { timeout: 30000 });
 
@@ -451,9 +819,10 @@ async function printToWindowsFromWSL(
 
     // Cleanup after a delay
     if (tempFilePath) {
+      const pathToClean = tempFilePath;
       setTimeout(async () => {
         try {
-          await fs.promises.unlink(tempFilePath!);
+          await fs.promises.unlink(pathToClean);
         } catch {
           // Ignore cleanup errors
         }
@@ -462,7 +831,6 @@ async function printToWindowsFromWSL(
 
     return { printerName, jobId };
   } catch (error) {
-    // Cleanup temp file on error
     if (tempFilePath) {
       try {
         await fs.promises.unlink(tempFilePath);
@@ -485,17 +853,8 @@ async function printToWindowsFromWSL(
  * @returns Print queue status
  */
 export async function getPrintJobStatus(jobId?: string): Promise<string> {
-  try {
-    const command = jobId ? `lpq ${jobId}` : "lpq";
-    const { stdout } = await execAsync(command);
-    return stdout;
-  } catch (error) {
-    throw new Error(
-      `Failed to get job status: ${
-        error instanceof Error ? error.message : String(error)
-      }`
-    );
-  }
+  if (platform === "windows") return win_getPrintJobStatus(jobId);
+  return cups_getPrintJobStatus(jobId);
 }
 
 /**
@@ -503,15 +862,8 @@ export async function getPrintJobStatus(jobId?: string): Promise<string> {
  * @param jobId Job ID to cancel, or printer name to cancel all jobs
  */
 export async function cancelPrintJob(jobId: string): Promise<void> {
-  try {
-    await execAsync(`cancel ${jobId}`);
-  } catch (error) {
-    throw new Error(
-      `Failed to cancel job: ${
-        error instanceof Error ? error.message : String(error)
-      }`
-    );
-  }
+  if (platform === "windows") return win_cancelPrintJob(jobId);
+  return cups_cancelPrintJob(jobId);
 }
 
 /**
@@ -543,7 +895,8 @@ export async function getAvailableMediaSizes(
 
 /**
  * Watch for paused printers and automatically resume them
- * Runs in a loop checking every second
+ * Runs in a loop checking every second.
+ * Works on all platforms: CUPS, Windows, and WSL.
  * @param options Options for the watcher
  * @returns Stop function to stop the watcher
  */
@@ -566,19 +919,15 @@ export function watchAndResumePrinters(options: {
     if (!isRunning) return;
 
     try {
-      // Get printers to check
       let printersToCheck: Printer[];
 
       if (printerNames && printerNames.length > 0) {
-        // Check specific printers
         const allPrinters = await getAllPrinters();
         printersToCheck = allPrinters.filter(p => printerNames.includes(p.name));
       } else {
-        // Check all USB printers by default
         printersToCheck = await getUSBPrinters();
       }
 
-      // Check each printer
       for (const printer of printersToCheck) {
         const isEnabled = await isPrinterEnabled(printer.name);
 
@@ -595,16 +944,13 @@ export function watchAndResumePrinters(options: {
       }
     }
 
-    // Schedule next check
     if (isRunning) {
       setTimeout(check, interval);
     }
   };
 
-  // Start the watcher
   check();
 
-  // Return stop function
   return () => {
     isRunning = false;
   };

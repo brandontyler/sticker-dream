@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
 import { cors } from 'hono/cors';
 import { GoogleGenAI } from "@google/genai";
+import * as os from 'node:os';
 import { printToUSB, watchAndResumePrinters } from './print.ts';
 
 const app = new Hono();
@@ -10,7 +11,16 @@ const PORT = 3000;
 // Enable CORS for Vite dev server
 app.use('/*', cors());
 
-watchAndResumePrinters();
+// Log detected print platform
+const isWindows = process.platform === 'win32';
+const isWSL = os.release().toLowerCase().includes('microsoft');
+const printPlatform = isWindows ? 'Windows (native)' : isWSL ? 'WSL (Windows bridge)' : 'CUPS (macOS/Linux)';
+console.log(`🖨️  Print platform: ${printPlatform}`);
+
+watchAndResumePrinters({
+  onResume: (name) => console.log(`🔄 Auto-resumed printer: ${name}`),
+  onError: (err) => console.warn(`⚠️ Printer watcher error: ${err.message}`),
+});
 
 // Initialize Google AI
 const ai = new GoogleGenAI({

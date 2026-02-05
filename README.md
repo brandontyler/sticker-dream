@@ -27,9 +27,12 @@ GEMINI_API_KEY=your_api_key_here
 
 3. Connect a thermal printer:
    - **macOS/Linux**: USB thermal printer via CUPS
+   - **Windows (native)**: USB or Bluetooth via the Windows print system (PowerShell `Get-Printer` / `Start-Process -Verb PrintTo`)
+     - Install the printer driver and ensure the printer is visible in **Settings > Printers & scanners**
+     - The app auto-detects USB printers; if none are found it falls back to the default printer
    - **WSL (Windows Subsystem for Linux)**: Bluetooth or USB via Windows printer system
-     - For Bluetooth: Pair your Phomemo 241BT in Windows Settings, ensure it's named "PM-241-BT"
-     - Automatically routes print jobs from WSL to Windows printer
+     - For Bluetooth: Pair your Phomemo 241BT in Windows Settings
+     - Automatically discovers printers via the WSL-to-Windows bridge and routes print jobs through PowerShell
 
 ## Running
 
@@ -63,14 +66,23 @@ While any printer will work, I'm using a 4x6 thermal printer with 4x6 shipping l
 
 ### Bluetooth Support
 
-**WSL Users**: Bluetooth printing is fully supported! The app automatically detects WSL and routes print jobs through Windows.
+**Windows (native)**: Bluetooth printing is fully supported. Pair your thermal printer in Windows Bluetooth settings, install the driver, and the app will discover it via `Get-Printer`.
+
+**WSL Users**: Bluetooth printing is fully supported. The app automatically detects WSL and routes print jobs through Windows PowerShell.
 - Pair your Phomemo 241BT via Windows Bluetooth settings
-- Install the printer driver and ensure it's named "PM-241-BT"
-- The app will automatically find and use it
+- Install the printer driver so it appears in Windows printer settings
+- The app will automatically discover and use the best available printer
 
 **macOS/Linux**: Bluetooth printers can work via CUPS with appropriate Bluetooth backend configuration.
 
 **Alternative printers**: Niimbot / "Cat printer" bluetooth printers may work but use plastic labels (not ideal for coloring).
+
+### Platform Detection
+
+The app auto-detects your platform at startup:
+- **Windows** (`process.platform === 'win32'`): Uses PowerShell cmdlets (`Get-Printer`, `Set-Printer`, `Start-Process -Verb PrintTo`)
+- **WSL**: Detected via `os.release()` containing "microsoft"; bridges to Windows PowerShell at `/mnt/c/Windows/System32/WindowsPowerShell/`
+- **macOS/Linux**: Uses CUPS commands (`lpstat`, `lp`, `cupsenable`, etc.)
 
 ## Tips
 
